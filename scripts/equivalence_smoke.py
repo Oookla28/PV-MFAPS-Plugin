@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Toy Legacy/Fused equivalence check for the public executor contract."""
+"""Minimal PyTorch smoke check verifying the ``FusedExecutor`` contract.
+
+Confirms output tensor shapes and verifies that a single mini-batch forward
+executes exactly one physical encoder pass (``physical_encoder_forwards == 1``).
+"""
 from __future__ import annotations
 
 import sys
@@ -13,13 +17,21 @@ from pv_mfaps_plugin import ActionPlan, FusedExecutor, trace_summary  # noqa: E4
 
 
 def main() -> None:
+    """Run a deterministic single-batch check on ``FusedExecutor``."""
     torch.manual_seed(3407)
-    plan = ActionPlan(k=(0, 1, 0, 1), alpha=(0.0, 0.25, 0.0, 0.25), budget=1.0,
-                      expected_cost=0.5, objective=0.0, certificate={"scope": "toy"})
+    plan = ActionPlan(
+        k=(0, 1, 0, 1),
+        alpha=(0.0, 0.25, 0.0, 0.25),
+        budget=1.0,
+        expected_cost=0.5,
+        objective=0.0,
+        certificate={"scope": "toy"},
+    )
     encoder = torch.nn.Linear(4, 4, bias=False)
     head = torch.nn.Linear(4, 4, bias=False)
     x = torch.randn(8, 4)
     y = torch.randint(0, 4, (8,))
+
     executor = FusedExecutor(encoder, head, plan)
     logits, alpha, trace = executor.forward(x, y)
     assert logits.shape == (8, 4)

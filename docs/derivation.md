@@ -1,176 +1,159 @@
-# From feedback residuals to a finite action plan
+# From Feedback Residuals to a Finite Action Plan
 
-This document describes the part of the training loop owned by the plug-in. The host trainer still controls the backbone, optimizer, data loader and checkpoint lifecycle. The plug-in converts a measurable feedback discrepancy into a finite, auditable action plan.
+This technical note specifies the mathematical contract owned by **PV-MFAPS Plugin**. The host trainer retains control over the backbone, optimizer, data pipeline, and checkpoint lifecycle; the plug-in maps a measurable encoder-gradient discrepancy onto a finite, auditable classwise action plan.
 
 ## 1. Two readout heads, one measurable question
 
-Let `ψ` denote the encoder parameters, `W_t` the current readout and `W̃_t` a FIT-only reference readout obtained by a short inner refinement. On a fixed batch, use the same loss
+Let $\psi_t$ denote the encoder parameters at step $t$, $W_t$ the current native readout, and $\widetilde{W}_t$ a FIT-only reference readout obtained by short inner refinement on the current representation. On a fixed mini-batch $\{(x_i, y_i)\}_{i=1}^{m}$, evaluate both heads under the same classification loss:
 
 $$
-L(\psi,W)=\frac{1}{m}\sum_{i=1}^{m}
-\ell\bigl(W z_\psi(x_i),y_i\bigr).
+L(\psi, W) = \frac{1}{m}\sum_{i=1}^{m} \ell\!\left(W z_{\psi}(x_i),\, y_i\right).
 $$
 
-The current and reference readouts produce
+The current and reference readouts induce two encoder gradients:
 
 $$
-g_t=\nabla_{\psi}L(\psi_t,W_t),
-\qquad
-\widetilde g_t=\nabla_{\psi}L(\psi_t,\widetilde W_t).
+g_t = \nabla_{\psi} L(\psi_t, W_t), \qquad \widetilde{g}_t = \nabla_{\psi} L(\psi_t, \widetilde{W}_t).
 $$
 
-The plug-in records their difference
+Their difference defines the **feedback residual**:
 
 $$
-e_t=g_t-\widetilde g_t.
+e_t = g_t - \widetilde{g}_t.
 $$
 
-This residual has a narrow interpretation. It measures how much the encoder update changes when the current readout is replaced by a locally refined readout on the same FIT batch.
+The vector $e_t$ answers one narrow, directly measurable question: how much does the encoder update change when the current readout is replaced by a locally refined readout on the same FIT batch?
 
-For comparison across batches and training stages, the normalized diagnostic is
+To compare this discrepancy across batches and training stages, define the scale-normalized diagnostic:
 
 $$
-\kappa_t=
-\frac{\lVert e_t\rVert_2}
-{\lVert\widetilde g_t\rVert_2+\delta},
+\kappa_t = \frac{\lVert e_t \rVert_2}{\lVert \widetilde{g}_t \rVert_2 + \delta},
 $$
 
-where `δ` prevents division by a value close to zero. `κ_t` is a trajectory-level diagnostic. It should be stored together with the checkpoint, FIT batch, loss definition and calibration source that produced it.
+where $\delta > 0$ prevents division near zero. The scalar $\kappa_t$ is a trajectory-level diagnostic rather than a population generalization bound, and should be logged alongside the checkpoint, FIT batch, loss definition, and calibration source that produced it.
 
 ## 2. A minimal two-class example
 
-Consider two classes and two possible actions, `(0,0)` and `(1,0.25)`. Let
+Consider $C = 2$ classes and two candidate actions, $(0, 0)$ and $(1, 0.25)$, with FIT calibration quantities:
 
 $$
-A_1=A_2=1,
-\qquad
-\rho_1=0.9,
-\qquad
-\rho_2=0.7,
-\qquad
-\sigma_1=\sigma_2=0.1,
-\qquad
-n_1=n_2=10.
+A_1 = A_2 = 1, \qquad \rho_1 = 0.9, \qquad \rho_2 = 0.7, \qquad \sigma_1 = \sigma_2 = 0.1, \qquad n_1 = n_2 = 10.
 $$
 
-For the native action `(0,0)`, both proxy risks are `1`. With `ξ=1.01`, the refined action gives
+Under the native action $(0, 0)$, both classes retain proxy risk $1$. With stability growth factor $\xi = 1.01$, applying the refined action $(1, 0.25)$ yields:
 
 $$
-U_1(1,0.25)
-=0.75^2\times0.9^2
-+0.25^2\times\frac{0.1^2}{10}\times1.01
-\approx0.4557,
+U_1(1, 0.25) = 0.75^2 \times 0.9^2 + 0.25^2 \times \frac{0.1^2}{10} \times 1.01 \approx 0.4557,
 $$
 
 $$
-U_2(1,0.25)
-=0.75^2\times0.7^2
-+0.25^2\times\frac{0.1^2}{10}\times1.01
-\approx0.2757.
+U_2(1, 0.25) = 0.75^2 \times 0.7^2 + 0.25^2 \times \frac{0.1^2}{10} \times 1.01 \approx 0.2757.
 $$
 
-If the budget allows one refined action, uniform weighting selects class 2. The decision follows from the supplied risk table. No additional rule is needed. This is the smallest example of the plug-in's behaviour: calibration supplies the table, the action grid defines what can be done, and the budget determines how many actions can be afforded.
+When the budget permits only one refined action under uniform class weights, the allocator selects class 2 because it yields the larger risk reduction ($0.7243$ vs. $0.5443$). No heuristic tie-breaker is needed: calibration populates the risk table, the discrete grid defines feasible actions, and the budget fixes how many refinements can be funded.
 
 ## 3. The classwise risk table
 
-For class `c` and action `a=(k,α)`, the default proxy is
+For class $c \in \{1, \dots, C\}$ and discrete action $a = (k, \alpha)$, the general blended risk proxy is:
 
 $$
-U_c(k,\alpha)=(1-\alpha)^2 A_c\rho_c^{2k}+\alpha^2\frac{\sigma_c^2}{n_c}\xi^k.
+U_c(k, \alpha) = (1 - \alpha)^2 A_c \rho_c^{2k} + \alpha^2 \frac{\sigma_c^2}{n_c}\xi^k.
 $$
 
-The first term describes the residual component that may decrease with additional inner steps. The second term accounts for batch variation, FIT support and the growth factor `ξ`.
+The first term captures the residual component that contracts at rate $\rho_c^{2k}$ with additional inner steps. The second term models variance inflation as a function of batch variation $\sigma_c$, FIT support $n_c$, and per-step stability factor $\xi > 0$.
 
-`A_c`, `ρ_c`, `σ_c` and `n_c` are FIT calibration quantities. A host trainer may replace the default formula with a measured per-action risk table and pass those values directly to the DP solver.
+Here $A_c$, $\rho_c$, $\sigma_c$, and $n_c$ are FIT-only calibration quantities. In `allocator_core.py`, the default offline helper `risk_envelope` evaluates the $\alpha$-free upper-bound form
+
+$$
+U_c(k) = A_c \rho_c^{2k} + \frac{\sigma_c^2}{n_c}\xi^k,
+$$
+
+while enforcing the legality rule $k = 0 \implies \alpha = 0$. Host trainers with an empirically measured or domain-specific risk table may pass those values directly to the discrete solver instead of relying on the default proxy.
 
 ## 4. Budgeted discrete optimization
 
-Let `q_c` denote the class weight, `ν_c≥0` an optional tail emphasis, `d_c(a_c)` the action cost and `B` the total budget. The allocation problem is
+Let $q_c$ denote the normalized class frequency ($\sum_{c=1}^{C} q_c = 1$), $\mu \ge 0$ the macro-risk weight, $\nu_c \ge 0$ an optional tail-group emphasis, $d_c(a_c)$ the action cost, and $B \ge 0$ the total budget. The allocation problem is:
 
 $$
-\min_{a_1,\ldots,a_C}
-\sum_{c=1}^{C}
-\left(\frac{\mu}{C}+\nu_c\right)U_c(a_c)
-\quad\text{s.t.}\quad
-\sum_{c=1}^{C}d_c(a_c)\le B.
+\min_{a_1, \dots, a_C \in \mathcal{A}} \sum_{c=1}^{C} \left(\frac{\mu}{C} + \nu_c\right) U_c(a_c)
+\quad \text{s.t.} \quad
+\sum_{c=1}^{C} d_c(a_c) \le B,
 $$
 
-The actions come from a finite set
+with optional hard caps on average risk ($\frac{1}{C}\sum_{c=1}^{C} U_c(a_c) \le \tau_{\mathrm{macro}}$) and protected tail classes $\mathcal{T}$ ($\max_{c \in \mathcal{T}} U_c(a_c) \le \tau_{\mathrm{tail}}$).
+
+Actions are drawn from a finite set:
 
 $$
-\mathcal A=\{(0,0),(1,\alpha_1),(2,\alpha_2),(4,\alpha_4),\ldots\}.
+\mathcal{A} = \{(0, 0),\; (1, \alpha_1),\; (2, \alpha_2),\; (4, \alpha_4),\; \dots\},
 $$
 
-The implementation enforces `k=0 ⇒ α=0`. The finite grid makes each decision explicit and allows the selected plan, cost and objective to be written into a manifest.
+with the invariant $k = 0 \implies \alpha = 0$. Restricting allocation to a finite grid keeps every per-class decision transparent and directly serializable into a run manifest.
 
 ## 5. Pareto-frontier dynamic programming
 
-After processing classes `1,…,j`, a DP state is
+After processing classes $1, \dots, j$, a dynamic-programming state is represented by the tuple:
 
 $$
-S_j=(b_j,r_j,s_j,\pi_j),
+S_j = (b_j, r_j, s_j, \pi_j),
 $$
 
-where `b_j` is the quantized cost, `r_j` the accumulated risk, `s_j` the weighted objective and `π_j` the selected action prefix.
+where $b_j \in \mathbb{Z}_{\ge 0}$ is the quantized cumulative cost, $r_j$ is the accumulated unweighted risk, $s_j$ is the weighted objective, and $\pi_j$ is the selected action prefix.
 
-Adding action `a` for class `j+1` gives
+Extending $S_j$ with action $a$ for class $j + 1$ produces:
 
 $$
-S_{j+1}=
-\bigl(b_j+d_{j+1}(a),
-      r_j+U_{j+1}(a),
-      s_j+w_{j+1}U_{j+1}(a),
-      \pi_j\cup\{a\}\bigr).
+S_{j+1} = \left(b_j + \tilde{d}_{j+1}(a),\; r_j + U_{j+1}(a),\; s_j + w_{j+1} U_{j+1}(a),\; \pi_j \cup \{a\}\right),
 $$
 
-States above the budget are discarded. At the same quantized cost, a state is dominated when another state has no larger risk and no larger objective. Dominated states can be removed without changing the optimum of the finite quantized problem.
+where $w_{j+1} = \mu / C + \nu_{j+1}$. States exceeding the quantized budget $B_I$ or the total macro-risk cap $C \cdot \tau_{\mathrm{macro}}$ are pruned immediately. Within each quantized cost bucket $b_j$, a state is dominated if another state attains both no larger $r_j$ and no larger $s_j$. Retaining only the 2D Pareto frontier in $(r_j, s_j)$ preserves exact optimality for the discrete quantized problem even when `macro_cap` is active.
 
-The solver rounds costs upward after multiplying them by `budget_scale`. This is conservative, but it prevents a returned action from exceeding the original floating-point budget because of rounding. The certificate records the action grid, quantization scale, selected actions, actual cost, objective and frontier sizes.
+To prevent floating-point rounding from violating the original budget $B$, the solver applies conservative integer quantization at scale $S$ (`budget_scale`, default `1000`):
 
-The phrase “discrete optimum” therefore refers to the supplied risk table, action set and quantized cost model. It does not turn a FIT proxy into a population-level statistical guarantee.
+$$
+\tilde{d}_c(a_c) = \left\lceil \max\!\left(0, d_c(a_c)\right) \cdot S \right\rceil, \qquad B_I = \left\lfloor B \cdot S \right\rfloor.
+$$
+
+The returned certificate (`OPTIMAL_DISCRETE_QUANTIZED_COST`) records the action grid, quantization scale, selected actions, actual floating-point cost, budget slack, objective, and frontier sizes. Exact optimality holds strictly with respect to the supplied risk table, action set, and quantized cost model, not as a population-level statistical guarantee.
 
 ## 6. Why Fused execution reduces work
 
-A Legacy path may evaluate native, reference and solver actions as separate branches, repeating the encoder computation for the same batch. The Fused path computes the feature once
+A naive Legacy execution path evaluates native, reference, and solver actions through separate branches, invoking the encoder repeatedly on the same mini-batch. The Fused path computes the shared representation once:
 
 $$
-H=\mathrm{Encoder}(X),
+H = \mathrm{Encoder}(X),
 $$
 
-and then applies the readout branches
+and reuses $H$ across readout branches:
 
 $$
-Z_{\mathrm{native}}=W_tH,
-\qquad
-Z_{\mathrm{ref}}=\widetilde W_tH.
+Z_{\mathrm{native}} = W_t H, \qquad Z_{\mathrm{ref}} = \widetilde{W}_t H.
 $$
 
-The comparison must preserve the logical action sequence
+Valid Legacy vs. Fused comparisons must preserve identical logical action sequences:
 
 $$
-\text{logical actions}_{\mathrm{Legacy}}
-=\text{logical actions}_{\mathrm{Fused}},
+\text{logical actions}_{\mathrm{Legacy}} = \text{logical actions}_{\mathrm{Fused}},
 $$
 
-while allowing the physical encoder work to decrease
+while reducing physical encoder work:
 
 $$
-\text{physical forwards}_{\mathrm{Fused}}
-<\text{physical forwards}_{\mathrm{Legacy}}.
+\text{physical forwards}_{\mathrm{Fused}} < \text{physical forwards}_{\mathrm{Legacy}}.
 $$
 
-`ExecutionTrace` stores these counts separately. A host comparison should reset model state, optimizer state and random seeds between paths and use synchronized CUDA timing.
+`ExecutionTrace` records logical and physical counters independently. Host equivalence audits should reset model weights, optimizer states, data order, and RNG seeds identically across both paths, and measure GPU latency with explicit CUDA synchronization.
 
-## 7. What a complete host run should leave behind
+## 7. Reproducibility checklist for host runs
 
-A reproducible host integration should save:
+A complete host integration should archive the following artifacts per run:
 
-1. the FIT calibration data and source hash;
-2. the class order, action grid and budget;
-3. the selected `(k,α)` plan and DP certificate;
-4. logical native, reference and solver counters;
+1. FIT calibration arrays and their source content hash;
+2. fixed class ordering, discrete action grid, and budget scale;
+3. selected $(k_c, \alpha_c)$ plan and exact DP certificate;
+4. logical native, reference, and solver step counters;
 5. physical encoder forward and backward counters;
-6. FIT metrics, evaluation metrics, FLOPs and wall-clock;
-7. the frozen checkpoint, configuration hash and evaluation manifest.
+6. FIT metrics, held-out evaluation metrics (with `held_reads_max == 0` during FIT), FLOPs, and synchronized wall-clock timing;
+7. frozen checkpoint, configuration hash, and post-freeze evaluation manifest.
 
-The plug-in then remains responsible for the measurement, allocation and trace layer, while the host project retains control over data, model and evaluation policy.
+Under this contract, PV-MFAPS owns measurement, discrete allocation, and execution tracing, while the host trainer retains full control over data splits, model architecture, and evaluation governance.

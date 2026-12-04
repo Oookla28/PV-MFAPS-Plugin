@@ -10,5 +10,6 @@ authors:
     given-names: ""
 license: MIT
 abstract: >-
-  A feedback-aware finite-action allocation layer for long-tailed training,
-  with long-tail loss helpers, fused execution hooks, and auditable traces.
+  A feedback-aware discrete precision-allocation plug-in for long-tailed
+  training, providing exact Pareto-frontier dynamic programming, shared
+  long-tail losses, single-pass Fused execution hooks, and auditable traces.

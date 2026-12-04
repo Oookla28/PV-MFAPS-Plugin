@@ -1,8 +1,9 @@
-"""Standalone policy construction for the PV-MFAPS plug-in.
+"""Host-facing policy builder and serialization layer for PV-MFAPS.
 
-The module turns FIT-only calibration arrays and a measured cost table into a
-class-conditional finite action plan.  It deliberately keeps calibration,
-allocation, and execution separate so a host trainer can replace any layer.
+Converts FIT-only calibration arrays into an immutable, JSON-serializable
+``ActionPlan`` backed by an exact Pareto-frontier DP certificate. Keeping
+calibration, discrete allocation, and execution separate allows host trainers
+to swap any layer independently.
 """
 from __future__ import annotations
 
@@ -16,12 +17,16 @@ from .allocator_core import solve_pv_mfaps_dp
 
 @dataclass(frozen=True)
 class Action:
+    """Discrete per-class action pair (inner steps ``k``, mixing weight ``alpha``)."""
+
     k: int
     alpha: float
 
 
 @dataclass(frozen=True)
 class ActionPlan:
+    """Certified classwise action plan returned by ``build_plan``."""
+
     k: tuple[int, ...]
     alpha: tuple[float, ...]
     budget: float
@@ -30,10 +35,12 @@ class ActionPlan:
     certificate: dict[str, Any]
 
     def to_dict(self) -> dict[str, Any]:
+        """Serialize the action plan and its solver certificate to a plain dict."""
         return asdict(self)
 
 
 def _array(calibration: Mapping[str, Any], name: str) -> np.ndarray:
+    """Extract and validate a one-dimensional float array from a calibration mapping."""
     value = np.asarray(calibration[name], dtype=float)
     if value.ndim != 1:
         raise ValueError(f"calibration[{name!r}] must be one-dimensional")
@@ -53,11 +60,23 @@ def build_plan(
     budget_scale: int = 1000,
     macro_cap: float | None = None,
 ) -> ActionPlan:
-    """Solve the finite-action allocation problem from FIT-only proxies.
+    """Build a certified discrete ``ActionPlan`` from FIT-only calibration arrays.
 
-    ``A``, ``rho``, ``sigma``, and ``n`` are calibration quantities.  The
-    returned certificate records the exact quantised-cost problem solved by the
-    DP.  It does not turn proxy calibration into a population-level theorem.
+    Args:
+        calibration: Mapping containing 1D arrays ``A``, ``rho``, ``sigma``,
+            and ``n`` aligned to one fixed class ordering.
+        budget: Total allowed expected action cost.
+        q: Optional class weights (defaults to uniform ``1 / C``).
+        mu: Nonnegative macro-risk weight.
+        nu: Optional nonnegative per-class tail emphasis vector.
+        k_grid: Candidate nonnegative integer inner-step counts.
+        alpha_grid: Candidate reference-feedback mixing weights for ``k > 0``.
+        xi: Positive per-step stability growth factor.
+        budget_scale: Integer quantization scale for conservative cost rounding.
+        macro_cap: Optional upper bound on mean unweighted proxy risk.
+
+    Returns:
+        An immutable ``ActionPlan`` satisfying ``k_c == 0 => alpha_c == 0.0``.
     """
     A = _array(calibration, "A")
     rho = _array(calibration, "rho")
@@ -111,7 +130,9 @@ def build_plan(
 
 
 def plan_from_json(path: str, **kwargs: Any) -> ActionPlan:
+    """Load a FIT calibration JSON file and solve its discrete ``ActionPlan``."""
     import json
     from pathlib import Path
+
     payload = json.loads(Path(path).read_text())
     return build_plan(payload, **kwargs)

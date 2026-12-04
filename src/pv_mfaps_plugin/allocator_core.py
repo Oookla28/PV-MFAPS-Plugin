@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
-"""PV-MFAPS finite-action constrained solver.
+"""Exact discrete constrained allocator for PV-MFAPS.
 
-This module is intentionally independent of the running A100 pilot.  It solves
-an integer action allocation over a finite action set using a Pareto-frontier
-DP.  The solver is exact for the quantised-cost problem and returns an explicit
-certificate; it does not claim that the proxy risk envelope is a generalisation
-theorem.  Callers must provide a separately justified risk envelope.
+Solves a finite-action classwise allocation problem under a quantized budget
+constraint using 2D Pareto-frontier dynamic programming. The solver is exact
+for the supplied risk table, discrete action grid, and conservatively quantized
+cost model, and emits an auditable certificate with every solution.
 
-The default envelope is
-    U_c(k) = A_c * rho_c**(2*k) + (sigma_c**2 / n_c) * xi**k.
-``xi`` is deliberately distinct from a CVaR tail level.  Alpha actions are
-optional and are required to be zero when k=0.
+The default offline risk proxy is:
+    U_c(k) = A_c * rho_c**(2 * k) + (sigma_c**2 / n_c) * xi**k,
+where ``xi`` is a per-step stability growth factor (distinct from a CVaR tail
+level). The proxy is an empirical calibration model rather than a population
+generalization theorem. Mixing weights ``alpha`` are paired with ``k > 0`` and
+are strictly constrained to ``alpha = 0`` whenever ``k = 0``.
 """
 from __future__ import annotations
 
@@ -24,7 +25,7 @@ import numpy as np
 
 @dataclass(frozen=True)
 class Action:
-    """One class-specific discrete action."""
+    """One candidate discrete action (k, alpha) for a single class."""
 
     k: int
     alpha: float
@@ -35,6 +36,8 @@ class Action:
 
 @dataclass(frozen=True)
 class _State:
+    """Dynamic-programming state after assigning actions to a prefix of classes."""
+
     cost_i: int
     risk_sum: float
     objective: float
@@ -49,11 +52,23 @@ def risk_envelope(
     k: int,
     xi: float = 1.01,
 ) -> np.ndarray:
-    """Compute the explicit proxy envelope used by the offline branch.
+    """Evaluate the default alpha-free classwise risk proxy at inner step count ``k``.
 
-    This is a proxy formula, not a theorem by itself.  A caller that has a
-    proven stability envelope should pass its resulting risk values directly
-    to ``solve_pv_mfaps_dp`` rather than relying on this helper.
+    Computes ``A * rho**(2 * k) + (sigma**2 / n) * xi**k`` elementwise across
+    classes. Increasing ``k`` contracts the first term at rate ``rho**(2*k)``
+    while inflating the variance term at rate ``xi**k``, so higher ``k`` is not
+    monotonically better for low-support tail classes.
+
+    Args:
+        A: Per-class residual scales.
+        rho: Per-class contraction proxies in ``[0, 1]``.
+        sigma: Per-class batch-variation proxies.
+        n: Positive FIT calibration support counts per class.
+        k: Nonnegative integer inner-refinement step count.
+        xi: Positive per-step stability growth factor.
+
+    Returns:
+        One-dimensional float array of proxy risks with shape ``(C,)``.
     """
     if xi <= 0:
         raise ValueError("xi must be positive")
@@ -85,12 +100,11 @@ def _class_cost(
     c: int,
     k: int,
 ) -> float:
-    """Resolve base cost then multiply by q_c.
+    """Resolve the expected action cost for class ``c`` at step count ``k``.
 
-    ``cost=None`` means expected action cost q_c*k.  A vector means a class
-    base cost independent of k (the common measured fixed-k calibration).  A
-    matrix may provide a measured cost for each class and k-index; callers
-    should pass ``cost_k`` together with ``k_grid`` in that case.
+    - ``cost=None`` uses linear expected cost ``q_c * k``.
+    - A 1D ``cost`` vector scales a per-class base unit cost by ``q_c`` and ``k``.
+    - Per-(class, k) measured cost tables must be supplied via ``cost_k``.
     """
     if cost is None:
         return float(q_c * k)
@@ -118,10 +132,12 @@ def _make_actions(
     tail_mask: np.ndarray,
     tail_cap: Optional[float],
 ) -> List[Action]:
+    """Enumerate all legal, tail-cap-feasible discrete actions for class ``c``."""
     actions: List[Action] = []
     for k in sorted(set(int(v) for v in k_grid)):
         if k < 0:
             raise ValueError("k_grid must be nonnegative")
+        # Enforce the legality invariant: k = 0 must imply alpha = 0.0.
         alphas = [0.0] if k == 0 else sorted(set(float(v) for v in alpha_grid))
         for alpha in alphas:
             if not (0.0 <= alpha <= 1.0):
@@ -133,7 +149,7 @@ def _make_actions(
                 ck = np.asarray(cost_k, dtype=float)
                 if ck.ndim != 2 or ck.shape[0] != len(A) or ck.shape[1] != len(k_grid):
                     raise ValueError("cost_k must have shape (C, len(k_grid))")
-                # k_grid is sorted and de-duplicated above; use original lookup.
+                # Look up the column index in the deduplicated, sorted k_grid.
                 kk = list(sorted(set(int(v) for v in k_grid))).index(k)
                 action_cost = float(q[c] * ck[c, kk])
             else:
@@ -146,17 +162,20 @@ def _make_actions(
 
 
 def _prune(states: Iterable[_State], tol: float = 1e-12) -> List[_State]:
-    """Pareto-prune states with identical quantised cost.
+    """Prune dominated DP states within each quantized cost bucket.
 
-    A state is dominated when another state has no larger risk sum and no larger
-    weighted objective.  Keeping only the Pareto frontier is exact for the
-    discretised-cost DP.
+    Within a fixed ``cost_i``, state A dominates state B if A has both no larger
+    unweighted ``risk_sum`` and no larger weighted ``objective``. Retaining the
+    2D Pareto frontier in ``(risk_sum, objective)`` preserves exact optimality
+    even when a hard ``macro_cap`` constraint on ``risk_sum`` is active.
     """
     by_cost: Dict[int, List[_State]] = {}
     for s in states:
         by_cost.setdefault(s.cost_i, []).append(s)
     kept: List[_State] = []
     for cost_i in sorted(by_cost):
+        # Sort by ascending risk_sum so each subsequent state is non-dominated
+        # iff it strictly improves the best objective seen so far.
         arr = sorted(by_cost[cost_i], key=lambda s: (s.risk_sum, s.objective, s.actions))
         frontier: List[_State] = []
         best_obj = float("inf")
@@ -165,8 +184,8 @@ def _prune(states: Iterable[_State], tol: float = 1e-12) -> List[_State]:
                 frontier.append(s)
                 best_obj = s.objective
             elif s.objective <= best_obj + tol:
-                # Same objective but lower/equal risk is already represented by
-                # the first state; retain deterministic tie-breaking only.
+                # Equal objective with no lower risk is already represented;
+                # skip to preserve deterministic tie-breaking.
                 continue
         kept.extend(frontier)
     return kept
@@ -193,14 +212,16 @@ def solve_pv_mfaps_dp(
     budget_scale: int = 1000,
     return_frontier_stats: bool = False,
 ) -> Dict[str, Any]:
-    """Solve the finite-action PV-MFAPS problem with exact budget DP.
+    """Solve the budgeted discrete PV-MFAPS allocation problem via exact DP.
 
-    The objective is ``sum_c w_c U_c(a_c)`` where
-    ``w_c = mu/C + nu_c``.  ``nu`` is the tail max-constraint subgradient and
-    should be nonnegative.  ``macro_cap`` is an average risk cap.  ``tail_cap``
-    filters actions for tail classes.  Costs are conservatively quantised with
-    ``ceil(cost * budget_scale)`` so any returned solution is feasible for the
-    original floating-point budget.
+    Minimizes ``sum_c (mu / C + nu_c) * U_c(a_c)`` subject to
+    ``sum_c d_c(a_c) <= budget``, with optional hard caps on average risk
+    (``macro_cap``) and protected tail-class risk (``tail_cap``).
+
+    Costs are quantized conservatively: each action cost is rounded upward via
+    ``ceil(cost * budget_scale)`` while the budget is rounded downward via
+    ``floor(budget * budget_scale)``. Every returned solution is therefore
+    strictly feasible under the original floating-point budget.
     """
     A = np.asarray(A, dtype=float)
     rho = np.asarray(rho, dtype=float)
@@ -236,6 +257,7 @@ def solve_pv_mfaps_dp(
             None if cost is None else np.asarray(cost, dtype=float),
             cost_k, weights, tail, tail_cap,
         ))
+    # Conservative budget floor guarantees quantized feasibility implies float feasibility.
     budget_i = int(floor(float(budget) * budget_scale + 1e-12))
     macro_total_cap = None if macro_cap is None else float(macro_cap) * C
     states: List[_State] = [_State(0, 0.0, 0.0, tuple())]
@@ -320,12 +342,12 @@ def solve_minimax_dp(
     tail_cap_candidates: Sequence[float],
     **kwargs: Any,
 ) -> Dict[str, Any]:
-    """Solve the discrete tail-minimax problem by enumerating risk caps.
+    """Solve the discrete tail-minimax problem by enumerating candidate risk caps.
 
-    Candidate caps can be all distinct action risks for tail classes.  The first
-    feasible cap is the exact minimum tail envelope for the quantised budget;
-    the weighted objective breaks ties.  This is an integer enumeration over a
-    finite action set, not a claim of continuous KKT equivalence.
+    Evaluates ``solve_pv_mfaps_dp`` over sorted ``tail_cap_candidates`` (for
+    example, the set of distinct action risks attainable by ``tail_classes``).
+    The first feasible cap achieves the exact minimum worst-case tail risk under
+    the quantized budget, with ties broken by the weighted objective.
     """
     C = len(kwargs["A"])
     mask = np.zeros(C, dtype=bool)
@@ -345,8 +367,7 @@ def solve_minimax_dp(
 
 
 if __name__ == "__main__":
-    # Tiny deterministic smoke, useful for remote preflight without touching
-    # the A100 runner.
+    # Minimal deterministic CPU preflight check for the standalone allocator.
     out = solve_pv_mfaps_dp(
         A=[2.0, 1.0, 3.0], rho=[0.9, 0.8, 0.95], sigma=[.1, .2, .3], n=[10, 5, 20],
         mu=1.0, nu=[.5, 0.0, .5], q=[.2, .3, .5], budget=.4,

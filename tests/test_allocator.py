@@ -1,7 +1,9 @@
+"""Unit tests for discrete action-plan determinism and legality invariants."""
 from pv_mfaps_plugin import build_plan
 
 
-def test_plan_is_legal_and_deterministic():
+def test_plan_is_legal_and_deterministic() -> None:
+    """Verify repeated solves match exactly and enforce ``k == 0 => alpha == 0``."""
     cal = {
         "A": [1.0, 1.2, 0.8, 1.4],
         "rho": [0.7, 0.8, 0.9, 0.75],
